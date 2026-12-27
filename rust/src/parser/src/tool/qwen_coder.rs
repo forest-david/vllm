@@ -102,16 +102,25 @@ impl QwenCoderMarkers {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum QwenCoderOpener {
+    /// The body started in the same chunk. Leave its token offsets intact.
+    Buffered(usize),
+    /// The opener ended a chunk. Keep it aside so the body can move in.
+    Detached(DecodedText),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum QwenCoderMode {
     Text,
-    ToolCall { end_marker_scan: MarkerScanState },
+    ToolCall {
+        opener: QwenCoderOpener,
+        end_marker_scan: MarkerScanState,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QwenCoderEvent {
-    Text {
-        len: usize,
-    },
+    Text,
     ToolCallStart,
     ToolCall {
         name: String,
@@ -188,18 +197,28 @@ impl Qwen3CoderToolParser {
     }
 
     /// Apply one parsed Qwen Coder event to parser state and output.
-    fn apply_event(&mut self, event: QwenCoderEvent, output: &mut ToolParserOutput) -> Result<()> {
+    fn apply_event(
+        &mut self,
+        event: QwenCoderEvent,
+        consumed_len: usize,
+        output: &mut ToolParserOutput,
+    ) -> Result<()> {
         match event {
-            QwenCoderEvent::Text { len: consumed_len } => {
-                output.push_text_prefix(&self.buffer, consumed_len);
-            }
+            QwenCoderEvent::Text => output.push_text_prefix(&self.buffer, consumed_len),
             QwenCoderEvent::ToolCallStart => {
+                // Keep the opener and its framing recoverable until the call commits.
+                let opener = if consumed_len == self.buffer.text.len() {
+                    QwenCoderOpener::Detached(self.buffer.take())
+                } else {
+                    QwenCoderOpener::Buffered(consumed_len)
+                };
                 self.mode = QwenCoderMode::ToolCall {
+                    opener,
                     end_marker_scan: MarkerScanState::default(),
                 };
+                return Ok(());
             }
             QwenCoderEvent::ToolCall { name, raw_params } => {
-                self.mode = QwenCoderMode::Text;
                 let arguments = self.tool_parameters.convert_params_with_schema(&name, raw_params);
                 // The template renders JSON values with Python separators.
                 let arguments = JsonStyle::Spaced
@@ -212,15 +231,11 @@ impl Qwen3CoderToolParser {
                     arguments,
                 });
                 self.emitted_tool_count += 1;
+                self.mode = QwenCoderMode::Text;
             }
         }
+        self.buffer.discard_prefix(consumed_len);
         Ok(())
-    }
-
-    fn reset(&mut self) -> DecodedText {
-        self.mode = QwenCoderMode::Text;
-        self.emitted_tool_count = 0;
-        std::mem::take(&mut self.buffer)
     }
 
     pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
@@ -251,6 +266,18 @@ impl ToolParser for Qwen3CoderToolParser {
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
+        // Keep leading zero-width tokens with the detached opener so the
+        // first nonempty body chunk still transfers its allocations.
+        if chunk.text.is_empty()
+            && self.buffer.text.is_empty()
+            && let QwenCoderMode::ToolCall {
+                opener: QwenCoderOpener::Detached(opener),
+                ..
+            } = &mut self.mode
+        {
+            opener.append(chunk);
+            return Ok(());
+        }
         self.buffer.append(chunk);
         let config = self.config;
 
@@ -264,8 +291,7 @@ impl ToolParser for Qwen3CoderToolParser {
                 )
             })?
         {
-            self.apply_event(event, output)?;
-            self.buffer.discard_prefix(consumed_len);
+            self.apply_event(event, consumed_len, output)?;
         }
 
         Ok(())
@@ -288,7 +314,18 @@ impl ToolParser for Qwen3CoderToolParser {
     }
 
     fn reset(&mut self) -> DecodedText {
-        Qwen3CoderToolParser::reset(self)
+        self.emitted_tool_count = 0;
+        let buffer = self.buffer.take();
+        match std::mem::replace(&mut self.mode, QwenCoderMode::Text) {
+            QwenCoderMode::ToolCall {
+                opener: QwenCoderOpener::Detached(mut opener),
+                ..
+            } => {
+                opener.append(buffer);
+                opener
+            }
+            _ => buffer,
+        }
     }
 }
 
@@ -301,7 +338,14 @@ fn parse_next_qwen_coder_event(
 ) -> ModalResult<QwenCoderEvent> {
     match mode {
         QwenCoderMode::Text => parse_text_event(input, after_tool_call),
-        QwenCoderMode::ToolCall { end_marker_scan } => {
+        QwenCoderMode::ToolCall {
+            opener,
+            end_marker_scan,
+        } => {
+            // The marker scan is relative to the start of the body.
+            if let QwenCoderOpener::Buffered(len) = opener {
+                input.next_slice(*len);
+            }
             tool_call_event(input, end_marker_scan, config)
         }
     }
@@ -321,8 +365,7 @@ fn parse_text_event(
     alt((
         alt((framed_start, &markers.start)).value(QwenCoderEvent::ToolCallStart),
         |input: &mut QwenCoderInput<'_>| {
-            safe_text_len_mul(input, &[framed_start, &markers.start])
-                .map(|len| QwenCoderEvent::Text { len })
+            safe_text_len_mul(input, &[framed_start, &markers.start]).map(|_| QwenCoderEvent::Text)
         },
     ))
     .parse_next(input)
@@ -1022,11 +1065,47 @@ mod tests {
     }
 
     #[test]
+    fn qwen_coder_reset_restores_uncommitted_wrapper_and_attributions() {
+        let bad = "<tool_call>\n<function=list_users>\n</function>\n</function>\n</tool_call>";
+        let text = format!("Ready.{bad}");
+        let tokenizer = tokenizer();
+        let expected = decode_chunks(&tokenizer, &["Ready.", bad]);
+        for width in [text.len(), "Ready.<tool_call>".len(), 3] {
+            let mut parser = parser();
+            let mut output = ToolParserOutput::default();
+            let chunks = decode_chunks(&tokenizer, &split_by_chars(&text, width));
+            let result =
+                chunks.into_iter().try_for_each(|chunk| parser.parse_into(chunk, &mut output));
+            assert!(result.is_err());
+            assert_eq!(output.normal_text(), "Ready.");
+            assert!(output.calls().is_empty());
+            assert_eq!(parser.reset(), expected[1]);
+            assert!(parser.reset().is_fully_empty());
+        }
+    }
+
+    #[test]
+    fn qwen_coder_reset_does_not_replay_an_emitted_call() {
+        let mut parser = parser();
+        let good = build_tool_call("get_weather", &[("location", "SF")]);
+        let bad = "\n<tool_call>\n<bad>\n</tool_call>";
+        let mut output = ToolParserOutput::default();
+        let chunk = decode(&dedicated(&format!("{good}{bad}")));
+        assert!(parser.parse_into(chunk, &mut output).is_err());
+        assert_eq!(output.calls().len(), 1);
+        assert!(output.normal_text().is_empty());
+        assert_eq!(
+            parser.reset(),
+            decode_chunks(&tokenizer(), &[&good, bad])[1]
+        );
+    }
+
+    #[test]
     fn qwen_coder_malformed_tool_call_fails_fast() {
         let mut parser = parser();
         let error = parser.parse_chunk("<tool_call>\n<bad>\n</tool_call>").unwrap_err();
 
-        expect![[r#"tool parser parsing failed: near "\n<bad>\n</tool_call>": "#]]
+        expect![[r#"tool parser parsing failed: near "<tool_call>\n<bad>\n</tool_call>": "#]]
             .assert_eq(&error.to_report_string());
     }
 
@@ -1039,7 +1118,7 @@ mod tests {
             )
             .unwrap_err();
 
-        expect![[r#"tool parser parsing failed: near "\n<function=get_weather>\n<parameter=location>SF</function>\n</tool_call>": "#]].assert_eq(&error.to_report_string());
+        expect![[r#"tool parser parsing failed: near "<tool_call>\n<function=get_weather>\n<parameter=location>SF</function>\n</tool_call": "#]].assert_eq(&error.to_report_string());
     }
 
     #[test]
